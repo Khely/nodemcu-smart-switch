@@ -1,0 +1,120 @@
+#include <painlessMesh.h>
+
+#define MESH_PREFIX "ESP_MESH"
+#define MESH_PASSWORD "12345678"
+#define MESH_PORT 5555
+
+Scheduler userScheduler;
+painlessMesh mesh;
+
+String nodeName = "ESP_Node_2"; // Unique name for this ESP
+int wifichannel = 0;
+const char* ssid = "ESP_MESH";
+
+// Define LED Pins
+#define Green D2  // LED that turns ON when "1" is received
+#define Red D7  // LED that turns ON when "0" is received
+
+void turnOffRed(){
+  digitalWrite(Red, HIGH);
+}
+
+void turnOnRed(){
+  digitalWrite(Red, LOW);
+}
+
+void receivedCallback(uint32_t from, String &msg) {
+  msg.trim();
+  Serial.printf("Received from %u: [%s] (Length: %d)\n", from, msg.c_str(), msg.length());
+
+  if (msg == "1") {
+    digitalWrite(Green, LOW);
+    turnOnRed();
+    Serial.println("✅ LED1 ON, LED2 OFF");
+  } else if (msg == "0") {
+    digitalWrite(Green, HIGH);
+    turnOffRed();
+    Serial.println("✅ LED1 OFF, LED2 ON");
+  } else {
+    Serial.println("❌ Invalid Message Received!");
+  }
+}
+
+void newConnectionCallback(uint32_t nodeId) {
+  Serial.printf("New Node Joined: %u\n", nodeId);
+}
+
+void changedConnectionsCallback() {
+  Serial.println("Mesh topology changed.");
+}
+
+void nodeTimeAdjustedCallback(int32_t offset) {
+  Serial.printf("Time adjusted by %d ms\n", offset);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(); // Ensure no active connection before scanning
+  
+  Serial.println("🔍 Scanning for WiFi...");
+
+  int networksFound = -1; // Initialize to an invalid state
+  while (networksFound == -1) {  // Wait until scan completes
+    networksFound = WiFi.scanNetworks();
+    Serial.println("⏳ Waiting for scan to complete...");
+    delay(500); // Small delay to prevent blocking
+  }
+
+
+  if (networksFound == 0) {
+    Serial.println("❌ No networks found!");
+  } else {
+    for (int i = 0; i < networksFound; i++) {
+      if (WiFi.SSID(i) == ssid) {
+        Serial.println("✅ Target SSID Found!");
+        Serial.print("📡 SSID: ");
+        Serial.println(WiFi.SSID(i));
+        Serial.print("📶 Channel: ");
+        Serial.println(WiFi.channel(i));
+        wifichannel = WiFi.channel(i);
+        break; // Stop searching once found
+      }
+    }
+    if (wifichannel == 0) {
+      Serial.println("❌ Target SSID not found.");
+    }
+  }
+
+  
+  pinMode(Green, OUTPUT);
+  pinMode(Red, OUTPUT);
+  digitalWrite(Green, LOW);
+  digitalWrite(Red, LOW);
+
+  mesh.setDebugMsgTypes(ERROR | STARTUP); // Debugging messages
+  mesh.init(MESH_PREFIX, MESH_PASSWORD, &userScheduler, MESH_PORT, WIFI_STA, wifichannel);
+  mesh.setRoot(false);
+  mesh.setContainsRoot(true);
+  mesh.onReceive(&receivedCallback);
+  mesh.onNewConnection(&newConnectionCallback);
+  mesh.onChangedConnections(&changedConnectionsCallback);
+  mesh.onNodeTimeAdjusted(&nodeTimeAdjustedCallback);
+
+  Serial.println("Connecting to 1st ESP Mesh Network...");
+}
+
+void loop() {
+  mesh.update(); // Required for mesh functionality
+
+  static unsigned long lastPrintTime = 0;
+  static unsigned long lastSendTime = 0;
+
+  // Print connected nodes every 5 seconds
+  if (millis() - lastPrintTime > 5000) { 
+    Serial.printf("[%s] Connected Nodes: %d\n", nodeName.c_str(), mesh.getNodeList().size());
+    lastPrintTime = millis();
+  }
+
+}

@@ -1,0 +1,172 @@
+#include <painlessMesh.h>
+
+#define MESH_PREFIX "ESP_MESH"
+#define MESH_PASSWORD "12345678"
+#define MESH_PORT 5555
+
+Scheduler userScheduler;
+painlessMesh mesh;
+
+String nodeName = "ESP_Node_3";
+const char* ssid = "ESP_MESH";
+int wifichannel = 0;
+bool buttonPressed = false;
+unsigned long lastButtonPress = 0;
+const int debounceTime = 500; // Debounce time
+String state = "0";
+
+// LED and Button Pins
+#define Green D2  
+#define Red D7  
+#define RELAY_PIN D5 
+#define BUTTON_PIN D1 
+
+void turnOffRed() { digitalWrite(Red, HIGH); }
+void turnOnRed() { digitalWrite(Red, LOW); }
+
+void receivedCallback(uint32_t from, String &msg) {
+  msg.trim();
+  Serial.printf("Received from %u: [%s] (Length: %d)\n", from, msg.c_str(), msg.length());
+
+  if (msg == "1") {
+    state = "1";
+    digitalWrite(Green, LOW);
+    turnOnRed();
+    digitalWrite(RELAY_PIN, HIGH); // Relay ON
+    Serial.println("✅ LED1 ON, LED2 OFF");
+  } else if (msg == "0") {
+    state = "0";
+    digitalWrite(Green, HIGH);
+    turnOffRed();
+    digitalWrite(RELAY_PIN, LOW); // Relay ON
+    Serial.println("✅ LED1 OFF, LED2 ON");
+  } else {
+    Serial.println("❌ Invalid Message Received!");
+  }
+}
+
+void newConnectionCallback(uint32_t nodeId) {
+  Serial.printf("New Node Joined: %u\n", nodeId);
+}
+
+void changedConnectionsCallback() {
+  Serial.println("Mesh topology changed.");
+}
+
+void nodeTimeAdjustedCallback(int32_t offset) {
+  Serial.printf("Time adjusted by %d ms\n", offset);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(); // Ensure no active connection before scanning
+  
+  Serial.println("🔍 Scanning for WiFi...");
+
+  int networksFound = -1; // Initialize to an invalid state
+  while (networksFound == -1) {  // Wait until scan completes
+    networksFound = WiFi.scanNetworks();
+    Serial.println("⏳ Waiting for scan to complete...");
+    delay(500); // Small delay to prevent blocking
+  }
+
+
+  if (networksFound == 0) {
+    Serial.println("❌ No networks found!");
+  } else {
+    for (int i = 0; i < networksFound; i++) {
+      if (WiFi.SSID(i) == ssid) {
+        Serial.println("✅ Target SSID Found!");
+        Serial.print("📡 SSID: ");
+        Serial.println(WiFi.SSID(i));
+        Serial.print("📶 Channel: ");
+        Serial.println(WiFi.channel(i));
+        wifichannel = WiFi.channel(i);
+        break; // Stop searching once found
+      }
+    }
+    if (wifichannel == 0) {
+      Serial.println("❌ Target SSID not found.");
+    }
+  }
+  
+  pinMode(Green, OUTPUT);
+  pinMode(Red, OUTPUT);
+  digitalWrite(Green, HIGH);
+  turnOffRed();
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW); // Start relay OFF (assuming active LOW relay)
+
+  mesh.setDebugMsgTypes(ERROR | STARTUP); // Debugging messages
+  mesh.init(MESH_PREFIX, MESH_PASSWORD, &userScheduler, MESH_PORT, WIFI_STA, wifichannel);
+  mesh.setRoot(false);
+  mesh.setContainsRoot(true);
+  mesh.onReceive(&receivedCallback);
+  mesh.onNewConnection(&newConnectionCallback);
+  mesh.onChangedConnections(&changedConnectionsCallback);
+  mesh.onNodeTimeAdjusted(&nodeTimeAdjustedCallback);
+
+  Serial.println("Connecting to 1st ESP Mesh Network...");
+}
+
+
+void loop() {
+  mesh.update();
+
+  static unsigned long lastPrintTime = 0;
+  static bool broadcastSent = false; // Flag to track if the message has been sent
+
+  int connectedNodes = mesh.getNodeList().size(); // Get connected nodes count
+
+  // Print connected nodes every 5 seconds
+  if (millis() - lastPrintTime > 5000) {
+    Serial.printf("[%s] Connected Nodes: %d\n", nodeName.c_str(), connectedNodes);
+    lastPrintTime = millis();
+  }
+
+  static int previousConnectedNodes = 0; // Store the last known node count
+
+  // Check if connected node count increased
+  if (connectedNodes > previousConnectedNodes) {  
+      String message = state;
+      mesh.sendBroadcast(message);
+      Serial.printf("📢 Sent state '0' due to new node connection. Total Nodes: %d\n", connectedNodes);
+  }
+
+  // Update the previous node count
+  previousConnectedNodes = connectedNodes;
+
+  // Button press detection with debounce
+  if (digitalRead(BUTTON_PIN) == LOW && !buttonPressed && millis() - lastButtonPress > debounceTime) {
+    lastButtonPress = millis();
+    buttonPressed = true;
+    Serial.println("🔘 Button Pressed! Sending state...");
+    handleToggle();
+  }
+
+  // Reset button flag when released
+  if (digitalRead(BUTTON_PIN) == HIGH) {
+    buttonPressed = false;
+  }
+}
+
+void handleToggle() {
+  // Toggle the state before broadcasting
+  if (state == "1") {
+    state = "0";
+    digitalWrite(Green, HIGH);
+    turnOffRed();
+    digitalWrite(RELAY_PIN, LOW); 
+  } else if (state == "0") {
+    state = "1";
+    digitalWrite(Green, LOW);
+    turnOnRed();
+    digitalWrite(RELAY_PIN, HIGH); // Relay ON
+  }
+
+  mesh.sendBroadcast(state);
+  Serial.println("📢 Broadcasted: " + state);
+}

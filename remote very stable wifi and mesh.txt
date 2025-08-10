@@ -1,0 +1,291 @@
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <painlessMesh.h>
+
+// 📡 Mesh Network Configuration
+#define MESH_PREFIX "ESP_MESH"
+#define MESH_PASSWORD "12345678"
+#define MESH_PORT 5555
+
+Scheduler userScheduler;
+painlessMesh mesh;
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+#define OLED_CS D8
+#define OLED_RST D4
+#define OLED_DC D3
+#define OLED_CLK D5
+#define OLED_MOSI D7
+#define BUTTON_PIN D1  // D8 pin for push button
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, OLED_MOSI, OLED_CLK, OLED_DC, OLED_RST, OLED_CS);
+
+const char* ssid = "core";
+const char* password = "corerouter";
+
+ESP8266WebServer server(80);
+String statusText = "OFF";
+int wifichannel = 0;
+
+const unsigned char wifi_icon93158[] PROGMEM = {
+  0x00, 0x00, 0x00, 0x00, 0x1f, 0xf0, 0x7c, 0x7c, 0xe0, 0x0e, 0xcf, 0xe6, 0x1c, 0x70, 0x33, 0x98,
+  0x0f, 0xe0, 0x0c, 0x60, 0x01, 0x00, 0x03, 0x80, 0x03, 0x80, 0x00, 0x00, 0x00, 0x00
+};
+
+// 📩 Mesh message received
+void receivedCallback(uint32_t from, String &msg) {
+  Serial.printf("Received from %u: %s\n", from, msg.c_str());
+
+  // Update statusText based on received message
+  if (msg == "1") {
+    statusText = "ON";
+  } else if (msg == "0") {
+    statusText = "OFF";
+  }
+
+  updateOLED();  // Update OLED with new status
+}
+void setup() {
+  Serial.begin(115200);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(); // Ensure no active connection before scanning
+  
+  Serial.println("🔍 Scanning for WiFi...");
+
+  int networksFound = -1; // Initialize to an invalid state
+  while (networksFound == -1) {  // Wait until scan completes
+    networksFound = WiFi.scanNetworks();
+    Serial.println("⏳ Waiting for scan to complete...");
+    delay(500); // Small delay to prevent blocking
+  }
+
+  
+
+  if (networksFound == 0) {
+    Serial.println("❌ No networks found!");
+  } else {
+    for (int i = 0; i < networksFound; i++) {
+      if (WiFi.SSID(i) == ssid) {
+        Serial.println("✅ Target SSID Found!");
+        Serial.print("📡 SSID: ");
+        Serial.println(WiFi.SSID(i));
+        Serial.print("📶 Channel: ");
+        Serial.println(WiFi.channel(i));
+        wifichannel = WiFi.channel(i);
+        break; // Stop searching once found
+      }
+    }
+    if (wifichannel == 0) {
+      Serial.println("❌ Target SSID not found.");
+    }
+  }
+
+  delay(1000); // Small delay to ensure scan is done
+  
+  // 🌐 Enable Mesh + WiFi STA mode
+  mesh.init(MESH_PREFIX, MESH_PASSWORD, MESH_PORT, WIFI_AP_STA, wifichannel);  
+  mesh.setRoot(true);  // 🚀 Set this ESP as the root node
+  mesh.setContainsRoot(true);  // Make sure it maintains the root status
+  mesh.onReceive(&receivedCallback);
+  
+  // 🔗 Enable simultaneous Internet and Mesh connectivity
+  mesh.stationManual(ssid, password);
+  
+  Serial.println("✅ Mesh network initialized with Internet access!");
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC)) {
+    Serial.println(F("⚠️ SSD1306 allocation failed"));
+    while (1); // Halt if OLED fails
+  }
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);  // Set D8 as input with pull-up resistor
+
+  updateOLED();  // Pass WiFi connection status
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/toggle", HTTP_GET, handleToggle);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.begin();
+  Serial.println("🌐 Web server started");
+}
+
+
+void printConnectedNodes() {
+  SimpleList<uint32_t> nodes = mesh.getNodeList();
+  Serial.printf("🔗 Connected Mesh Nodes (%d): ", nodes.size());
+  for (auto node : nodes) {
+    Serial.printf("%u ", node);
+  }
+  Serial.println();
+}
+
+String connectStatus = "Unknown";
+
+void checkWiFiStatus() {
+  static unsigned long lastCheck = 0;
+  static int disconnectCount = 0;  // Counter for failed connections
+
+  if (millis() - lastCheck > 10000) {  // Check every 10 seconds
+    lastCheck = millis();
+
+    if (WiFi.status() == WL_CONNECTED) {
+      connectStatus = "connected";
+      Serial.print("✅ WiFi Connected | IP: " + WiFi.localIP().toString());
+      Serial.println(" channel " + String(wifichannel));
+      disconnectCount = 0;  // Reset counter on successful connection
+
+      delay(1000);  // 1-second delay before printing connected nodes
+      printConnectedNodes();
+    } else {
+      connectStatus = "disconnected";
+      Serial.println("❌ WiFi Disconnected. Reconnecting...");
+      disconnectCount++;  // Increment failure count
+
+      if (disconnectCount >= 5) {  // Restart after 5 failures
+        Serial.println("🔄 Restarting ESP due to repeated WiFi failures...");
+        delay(1000);
+        ESP.restart();
+      }
+    }
+  }
+}
+
+
+bool buttonPressed = false;
+
+unsigned long wifiCheckInterval = 50000;  // 50 seconds on startup
+unsigned long lastWiFiCheck = 0;
+bool startupPhase = true;  // Flag for startup phase
+
+void loop() {
+  server.handleClient();
+  mesh.update(); // Required for mesh functionality
+  updateOLED();
+  
+  // Handle WiFi check timing
+  if (millis() - lastWiFiCheck >= wifiCheckInterval) {
+    lastWiFiCheck = millis();
+    checkWiFiStatus();
+    
+    if (startupPhase) {
+      // After first 50 seconds, switch to normal 10-second interval
+      wifiCheckInterval = 10000;  
+      startupPhase = false;  // Disable startup mode
+    }
+  }
+
+  // Check if the button is pressed (low because of the pull-up resistor)
+  if (digitalRead(BUTTON_PIN) == LOW && !buttonPressed) {
+    Serial.println("Button Pressed!");  
+    handleToggle();                     
+    buttonPressed = true;               
+    delay(500);  // Debounce delay
+  }
+
+  // Reset the buttonPressed flag when the button is released
+  if (digitalRead(BUTTON_PIN) == HIGH && buttonPressed) {
+    buttonPressed = false;
+    Serial.println("Button Released!");
+  }
+
+  delay(10);  // Small delay to prevent CPU overload
+}
+
+
+void handleRoot() {
+  String buttonText = (statusText == "ON") ? "Turn OFF" : "Turn ON";
+
+  String html = "<html><head><style>";
+  html += "body { font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; flex-direction: column; }";
+  html += "h1 { font-size: 80px; } p { font-size: 40px; } ";
+  html += "button { font-size: 80px; padding: 25px 40px; width: 420px; color: white; border: none; cursor: pointer; border-radius: 10px; }";
+  html += "button:hover { opacity: 0.8; }";
+  html += "</style></head><body>";
+  html += "<h1>ESP8266 Web Server</h1>";
+  html += "<p>WiFi SSID: " + String(ssid) + "</p>";
+  html += "<p>IP Address: " + WiFi.localIP().toString() + "</p>";
+  html += "<p>Current Status: <span id='status'>" + statusText + "</span></p>";
+  html += "<button id='toggleButton' onclick='toggleStatus()'>" + buttonText + "</button>";
+  html += "<script>";
+  html += "function updateStatus() {";
+  html += " fetch('/status').then(response => response.text()).then(data => {";
+  html += " document.getElementById('status').innerText = data;";
+  html += " document.getElementById('toggleButton').innerText = (data === 'ON') ? 'Turn OFF' : 'Turn ON';";
+  html += " document.getElementById('toggleButton').style.backgroundColor = (data === 'ON') ? 'red' : 'green';"; // Change button color dynamically
+  html += " });";
+  html += "}";
+  html += "function toggleStatus() { fetch('/toggle').then(() => setTimeout(updateStatus, 500)); }";
+  html += "setInterval(updateStatus, 2000);";
+  html += "</script></body></html>";
+
+  server.send(200, "text/html", html);
+}
+
+
+void handleToggle() {
+  statusText = (statusText == "ON") ? "OFF" : "ON";
+  String message = (statusText == "ON") ? "1" : "0";
+
+  mesh.sendBroadcast(message);  // 📡 Broadcast message
+  Serial.println("Broadcasted: " + message);
+
+  updateOLED();
+  server.send(200, "text/plain", statusText);
+}
+
+void handleStatus() {
+  server.send(200, "text/plain", statusText);
+}
+
+void updateOLED() {
+  display.clearDisplay();
+
+  int nodeCount = mesh.getNodeList().size();
+
+  // Declare variables before the if-else block
+  String IpAddress;
+  String displayText;
+
+  if (connectStatus == "connected") {
+    IpAddress = WiFi.localIP().toString() + " (" + String(wifichannel) + ")"; // ✅ Convert IPAddress to String
+    displayText = String(ssid) + " (" + String(nodeCount) + ")";
+  } else {
+    IpAddress = "....";
+    displayText = "No Connection";
+  }
+
+  // Draw background
+  display.fillRect(0, 0, 128, 32, SSD1306_WHITE);
+  display.fillRect(0, 32, 128, 32, SSD1306_WHITE);
+  
+  // WiFi icon
+  display.drawBitmap(5, 0, wifi_icon93158, 15, 15, SSD1306_BLACK);
+  
+  // Set text color and size
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_BLACK);
+  display.setCursor(23, 5);
+
+  // WiFi + Mesh Status  
+  
+  display.println(displayText);
+
+  // Connection status
+  display.setTextSize(4);
+  display.setCursor(35, 20);
+  display.println(statusText);
+
+  // Show IP if connected, otherwise show "No WiFi"
+  display.setTextSize(1);
+  display.setCursor(5, 55);
+  
+  display.print(IpAddress);
+
+  display.display();
+}
+
+
